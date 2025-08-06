@@ -18,20 +18,36 @@ A Go-based Prometheus exporter that retrieves hardware monitoring data from Libr
 
 ## Installation
 
+### Building on ARM/Raspberry Pi
+
 1. Clone this repository:
 ```bash
 git clone <repository-url>
 cd librehardwaremonitor-prometheus-exporter
 ```
 
-2. Install dependencies:
+2. Install Go on Raspberry Pi (if not already installed):
+```bash
+# Download and install Go for ARM
+wget https://go.dev/dl/go1.21.linux-armv6l.tar.gz
+sudo tar -C /usr/local -xzf go1.21.linux-armv6l.tar.gz
+echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc
+source ~/.bashrc
+```
+
+3. Install dependencies:
 ```bash
 go mod tidy
 ```
 
-3. Build the executable:
+4. Build the executable for ARM:
 ```bash
-go build -o librehardwaremonitor-exporter.exe
+GOOS=linux GOARCH=arm go build -o librehardwaremonitor-exporter
+```
+
+5. Make the executable executable:
+```bash
+chmod +x librehardwaremonitor-exporter
 ```
 
 ## Configuration
@@ -40,6 +56,8 @@ The exporter is configured to fetch data from `http://192.168.60.124:8085/data.j
 
 ## Usage
 
+### Manual Execution
+
 1. Start LibreHardwareMonitor with HTTP server enabled:
    - Launch LibreHardwareMonitor
    - Enable the HTTP server in the settings
@@ -47,12 +65,63 @@ The exporter is configured to fetch data from `http://192.168.60.124:8085/data.j
 
 2. Run the exporter:
 ```bash
-./librehardwaremonitor-exporter.exe
+./librehardwaremonitor-exporter
 ```
 
 3. Access the metrics:
    - Web interface: http://localhost:8080
    - Metrics endpoint: http://localhost:8080/metrics
+
+### Systemd Service
+
+1. Create a systemd service file:
+```bash
+sudo nano /etc/systemd/system/librehardwaremonitor-exporter.service
+```
+
+2. Add the following content:
+```ini
+[Unit]
+Description=LibreHardwareMonitor Prometheus Exporter
+After=network.target
+
+[Service]
+Type=simple
+User=librehardwaremonitor
+Group=librehardwaremonitor
+WorkingDirectory=/opt/librehardwaremonitor-exporter
+ExecStart=/opt/librehardwaremonitor-exporter/librehardwaremonitor-exporter
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+3. Create the user and directory:
+```bash
+sudo useradd -r -s /bin/false librehardwaremonitor
+sudo mkdir -p /opt/librehardwaremonitor-exporter
+sudo cp librehardwaremonitor-exporter /opt/librehardwaremonitor-exporter/
+sudo chown -R librehardwaremonitor:librehardwaremonitor /opt/librehardwaremonitor-exporter
+```
+
+4. Enable and start the service:
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable librehardwaremonitor-exporter
+sudo systemctl start librehardwaremonitor-exporter
+```
+
+5. Check service status:
+```bash
+sudo systemctl status librehardwaremonitor-exporter
+```
+
+6. View logs:
+```bash
+sudo journalctl -u librehardwaremonitor-exporter -f
+```
 
 ## Metrics
 
@@ -129,6 +198,8 @@ librehardwaremonitor_sensor_value{sensor_type="Load", sensor_name=~"Memory.*"}
 1. **Connection refused**: Ensure LibreHardwareMonitor is running with HTTP server enabled
 2. **No metrics**: Check that the LibreHardwareMonitor endpoint is accessible
 3. **Invalid data**: Verify the JSON structure matches the expected format
+4. **Service won't start**: Check logs with `sudo journalctl -u librehardwaremonitor-exporter -f`
+5. **Permission denied**: Ensure the service user has proper permissions
 
 ## Development
 
@@ -136,7 +207,7 @@ To modify the exporter:
 
 1. Edit `main.go` to change the data source URL or add new metrics
 2. Run `go mod tidy` to update dependencies
-3. Build with `go build -o librehardwaremonitor-exporter.exe`
+3. Build with `GOOS=linux GOARCH=arm go build -o librehardwaremonitor-exporter`
 
 ## License
 
