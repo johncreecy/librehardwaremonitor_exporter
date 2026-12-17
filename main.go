@@ -1,19 +1,28 @@
+// Command librehardwaremonitor_exporter scrapes the JSON endpoint of
+// LibreHardwareMonitor's remote web server and exposes the sensors as
+// Prometheus metrics.
 package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/collectors/version"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-// SensorData represents the structure of the JSON response
+// SensorData represents a node in the LibreHardwareMonitor data.json tree.
 type SensorData struct {
 	ID       int          `json:"id"`
 	Text     string       `json:"Text"`
@@ -26,163 +35,147 @@ type SensorData struct {
 	Children []SensorData `json:"Children,omitempty"`
 }
 
-// Prometheus metrics
 var (
-	sensorValue = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: "librehardwaremonitor_sensor_value",
-			Help: "Current value of a hardware sensor",
-		},
-		[]string{"sensor_id", "sensor_name", "sensor_type", "unit"},
-	)
+	sensorLabels = []string{"sensor_id", "sensor_name", "sensor_type", "unit"}
 
-	sensorMin = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: "librehardwaremonitor_sensor_min",
-			Help: "Minimum value of a hardware sensor",
-		},
-		[]string{"sensor_id", "sensor_name", "sensor_type", "unit"},
-	)
+	valueDesc = prometheus.NewDesc("librehardwaremonitor_sensor_value", "Current value of a hardware sensor", sensorLabels, nil)
+	minDesc   = prometheus.NewDesc("librehardwaremonitor_sensor_min", "Minimum value of a hardware sensor", sensorLabels, nil)
+	maxDesc   = prometheus.NewDesc("librehardwaremonitor_sensor_max", "Maximum value of a hardware sensor", sensorLabels, nil)
+	upDesc    = prometheus.NewDesc("librehardwaremonitor_up", "Whether the LibreHardwareMonitor data source is up", nil, nil)
 
-	sensorMax = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Name: "librehardwaremonitor_sensor_max",
-			Help: "Maximum value of a hardware sensor",
-		},
-		[]string{"sensor_id", "sensor_name", "sensor_type", "unit"},
-	)
+	scrapeDurationDesc = prometheus.NewDesc("lhm_exporter_scrape_duration_seconds", "Time taken to fetch and parse data from LibreHardwareMonitor", nil, nil)
+	scrapeErrorsDesc   = prometheus.NewDesc("lhm_exporter_scrape_errors_total", "Total number of failed fetches from LibreHardwareMonitor", nil, nil)
+	sensorsDesc        = prometheus.NewDesc("lhm_exporter_sensors", "Number of sensors exported in the last successful scrape", nil, nil)
 
-	up = prometheus.NewGauge(
-		prometheus.GaugeOpts{
-			Name: "librehardwaremonitor_up",
-			Help: "Whether the LibreHardwareMonitor data source is up",
-		},
-	)
+	// valueRe matches strings such as "45.2 °C", "-3 W" or "1,234 RPM".
+	valueRe = regexp.MustCompile(`^\s*(-?[0-9]+(?:[.,][0-9]+)?)\s*(.*?)\s*$`)
 )
 
-func init() {
-	prometheus.MustRegister(sensorValue)
-	prometheus.MustRegister(sensorMin)
-	prometheus.MustRegister(sensorMax)
-	prometheus.MustRegister(up)
-}
-
-// parseValue extracts numeric value and unit from a sensor value string
-func parseValue(valueStr string) (float64, string) {
-	if valueStr == "" {
-		return 0, ""
+// parseValue extracts the numeric value and unit from a sensor string such as
+// "45.2 °C". ok is false when the string holds no number (e.g. "" or "-").
+func parseValue(s string) (value float64, unit string, ok bool) {
+	m := valueRe.FindStringSubmatch(s)
+	if m == nil {
+		return 0, "", false
 	}
-
-	// Remove common units and extract numeric value
-	re := regexp.MustCompile(`^([0-9]+\.?[0-9]*)\s*([A-Za-z/%°]+)?$`)
-	matches := re.FindStringSubmatch(valueStr)
-	if len(matches) < 2 {
-		return 0, ""
-	}
-
-	value, err := strconv.ParseFloat(matches[1], 64)
+	// Some locales render the decimal separator as a comma.
+	v, err := strconv.ParseFloat(strings.Replace(m[1], ",", ".", 1), 64)
 	if err != nil {
-		return 0, ""
+		return 0, "", false
 	}
-
-	unit := ""
-	if len(matches) > 2 {
-		unit = matches[2]
-	}
-
-	return value, unit
+	return v, m[2], true
 }
 
-// processSensor recursively processes sensor data and extracts metrics
-func processSensor(sensor SensorData) {
-	// Only process sensors that have a SensorId (actual sensor data)
-	if sensor.SensorId != "" && sensor.Type != "" {
-		value, unit := parseValue(sensor.Value)
-		minValue, _ := parseValue(sensor.Min)
-		maxValue, _ := parseValue(sensor.Max)
-
-		// Create labels for the metric
-		labels := prometheus.Labels{
-			"sensor_id":   sensor.SensorId,
-			"sensor_name": sensor.Text,
-			"sensor_type": sensor.Type,
-			"unit":        unit,
-		}
-
-		// Only record if we have a valid value
-		if !math.IsNaN(value) && value != 0 {
-			sensorValue.With(labels).Set(value)
-		}
-		if !math.IsNaN(minValue) && minValue != 0 {
-			sensorMin.With(labels).Set(minValue)
-		}
-		if !math.IsNaN(maxValue) && maxValue != 0 {
-			sensorMax.With(labels).Set(maxValue)
-		}
-	}
-
-	// Recursively process children
-	for _, child := range sensor.Children {
-		processSensor(child)
-	}
+// collector fetches the sensor tree on every scrape, so concurrent scrapes
+// never share state.
+type collector struct {
+	url    string
+	client *http.Client
+	errors atomic.Uint64
 }
 
-// fetchData retrieves sensor data from LibreHardwareMonitor
-func fetchData(url string) (*SensorData, error) {
-	resp, err := http.Get(url)
+func (c *collector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- valueDesc
+	ch <- minDesc
+	ch <- maxDesc
+	ch <- upDesc
+	ch <- scrapeDurationDesc
+	ch <- scrapeErrorsDesc
+	ch <- sensorsDesc
+}
+
+func (c *collector) Collect(ch chan<- prometheus.Metric) {
+	start := time.Now()
+	defer func() {
+		ch <- prometheus.MustNewConstMetric(scrapeDurationDesc, prometheus.GaugeValue, time.Since(start).Seconds())
+		ch <- prometheus.MustNewConstMetric(scrapeErrorsDesc, prometheus.CounterValue, float64(c.errors.Load()))
+	}()
+
+	data, err := c.fetch()
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch data: %v", err)
+		c.errors.Add(1)
+		log.Printf("error fetching data: %v", err)
+		ch <- prometheus.MustNewConstMetric(upDesc, prometheus.GaugeValue, 0)
+		return
+	}
+	ch <- prometheus.MustNewConstMetric(upDesc, prometheus.GaugeValue, 1)
+	seen := map[string]bool{}
+	emit(ch, data, seen)
+	ch <- prometheus.MustNewConstMetric(sensorsDesc, prometheus.GaugeValue, float64(len(seen)))
+}
+
+func (c *collector) fetch() (*SensorData, error) {
+	resp, err := c.client.Get(c.url)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch data: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP request failed with status: %d", resp.StatusCode)
+		return nil, fmt.Errorf("unexpected HTTP status: %d", resp.StatusCode)
 	}
 
 	var data SensorData
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		return nil, fmt.Errorf("failed to decode JSON: %v", err)
+		return nil, fmt.Errorf("failed to decode JSON: %w", err)
 	}
-
 	return &data, nil
 }
 
-// metricsHandler handles the /metrics endpoint
-func metricsHandler(dataURL string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		// Reset all metrics
-		sensorValue.Reset()
-		sensorMin.Reset()
-		sensorMax.Reset()
-
-		// Fetch data from LibreHardwareMonitor
-		data, err := fetchData(dataURL)
-		if err != nil {
-			log.Printf("Error fetching data: %v", err)
-			up.Set(0)
-			promhttp.Handler().ServeHTTP(w, r)
-			return
+// emit walks the sensor tree and sends a metric for every sensor reading.
+// seen guards against duplicate label sets, which Prometheus rejects.
+func emit(ch chan<- prometheus.Metric, s *SensorData, seen map[string]bool) {
+	if s.SensorId != "" && s.Type != "" {
+		value, unit, ok := parseValue(s.Value)
+		if ok {
+			key := s.SensorId + "\x00" + s.Text + "\x00" + s.Type + "\x00" + unit
+			if !seen[key] {
+				seen[key] = true
+				labels := []string{s.SensorId, s.Text, s.Type, unit}
+				ch <- prometheus.MustNewConstMetric(valueDesc, prometheus.GaugeValue, value, labels...)
+				if v, _, ok := parseValue(s.Min); ok {
+					ch <- prometheus.MustNewConstMetric(minDesc, prometheus.GaugeValue, v, labels...)
+				}
+				if v, _, ok := parseValue(s.Max); ok {
+					ch <- prometheus.MustNewConstMetric(maxDesc, prometheus.GaugeValue, v, labels...)
+				}
+			}
 		}
-
-		// Process the sensor data
-		processSensor(*data)
-
-		// Set up status
-		up.Set(1)
-
-		// Serve metrics
-		promhttp.Handler().ServeHTTP(w, r)
+	}
+	for i := range s.Children {
+		emit(ch, &s.Children[i], seen)
 	}
 }
 
-func main() {
-	dataURL := "http://192.168.60.124:8085/data.json"
-	port := ":8080"
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
 
-	// Set up HTTP server
-	http.HandleFunc("/metrics", metricsHandler(dataURL))
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `<html>
+func main() {
+	dataURL := flag.String("lhm-url", envOr("LHM_URL", "http://localhost:8085/data.json"), "LibreHardwareMonitor data.json URL (env LHM_URL)")
+	listen := flag.String("listen", envOr("LISTEN_ADDR", ":8080"), "address to listen on (env LISTEN_ADDR)")
+	timeout := flag.Duration("timeout", 5*time.Second, "timeout for requests to LibreHardwareMonitor")
+	flag.Parse()
+
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(
+		&collector{url: *dataURL, client: &http.Client{Timeout: *timeout}},
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+		version.NewCollector("lhm_exporter"),
+	)
+
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.InstrumentMetricHandler(reg, promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg})))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `<html>
 <head><title>LibreHardwareMonitor Exporter</title></head>
 <body>
 <h1>LibreHardwareMonitor Exporter</h1>
@@ -191,7 +184,8 @@ func main() {
 </html>`)
 	})
 
-	log.Printf("Starting LibreHardwareMonitor exporter on port %s", port)
-	log.Printf("Fetching data from: %s", dataURL)
-	log.Fatal(http.ListenAndServe(port, nil))
+	srv := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	log.Printf("Starting LibreHardwareMonitor exporter on %s", *listen)
+	log.Printf("Fetching data from: %s", *dataURL)
+	log.Fatal(srv.ListenAndServe())
 }

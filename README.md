@@ -1,6 +1,8 @@
 # LibreHardwareMonitor Prometheus Exporter
 
-A Go-based Prometheus exporter that retrieves hardware monitoring data from LibreHardwareMonitor and exposes it as Prometheus metrics.
+A Go-based Prometheus exporter that retrieves hardware monitoring data from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) and exposes it as Prometheus metrics.
+
+> This project is not affiliated with the LibreHardwareMonitor project. It only reads the JSON served by LibreHardwareMonitor's remote web server.
 
 ## Features
 
@@ -12,47 +14,27 @@ A Go-based Prometheus exporter that retrieves hardware monitoring data from Libr
 
 ## Prerequisites
 
-- Go 1.21 or later
+- Go 1.26 or later (to build)
 - LibreHardwareMonitor running with HTTP server enabled
 - Network access to the LibreHardwareMonitor HTTP endpoint
 
 ## Installation
 
-### Building on ARM/Raspberry Pi
+Clone and build (set `GOOS`/`GOARCH` to cross-compile, e.g. `GOOS=linux GOARCH=arm64` for a Raspberry Pi 4/5, or `GOARCH=arm` for older models):
 
-1. Clone this repository:
 ```bash
-git clone <repository-url>
-cd librehardwaremonitor-prometheus-exporter
-```
-
-2. Install Go on Raspberry Pi (if not already installed):
-```bash
-# Download and install Go for ARM
-wget https://go.dev/dl/go1.21.linux-armv6l.tar.gz
-sudo tar -C /usr/local -xzf go1.21.linux-armv6l.tar.gz
-echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc
-source ~/.bashrc
-```
-
-3. Install dependencies:
-```bash
-go mod tidy
-```
-
-4. Build the executable for ARM:
-```bash
-GOOS=linux GOARCH=arm go build -o librehardwaremonitor-exporter
-```
-
-5. Make the executable executable:
-```bash
-chmod +x librehardwaremonitor-exporter
+git clone https://github.com/johncreecy/librehardwaremonitor_exporter.git
+cd librehardwaremonitor_exporter
+go build -o librehardwaremonitor_exporter
 ```
 
 ## Configuration
 
-The exporter is configured to fetch data from `http://192.168.60.124:8085/data.json` by default. You can modify the URL in `main.go` if needed.
+| Flag | Environment variable | Default | Description |
+|------|----------------------|---------|-------------|
+| `-lhm-url` | `LHM_URL` | `http://localhost:8085/data.json` | LibreHardwareMonitor data endpoint |
+| `-listen` | `LISTEN_ADDR` | `:8080` | Address the exporter listens on |
+| `-timeout` | | `5s` | Timeout for requests to LibreHardwareMonitor |
 
 ## Usage
 
@@ -63,9 +45,9 @@ The exporter is configured to fetch data from `http://192.168.60.124:8085/data.j
    - Enable the HTTP server in the settings
    - Note the IP address and port (default: 8085)
 
-2. Run the exporter:
+2. Run the exporter, pointing it at LibreHardwareMonitor:
 ```bash
-./librehardwaremonitor-exporter
+./librehardwaremonitor_exporter -lhm-url http://<host>:8085/data.json
 ```
 
 3. Access the metrics:
@@ -76,7 +58,7 @@ The exporter is configured to fetch data from `http://192.168.60.124:8085/data.j
 
 1. Create a systemd service file:
 ```bash
-sudo nano /etc/systemd/system/librehardwaremonitor-exporter.service
+sudo nano /etc/systemd/system/librehardwaremonitor_exporter.service
 ```
 
 2. Add the following content:
@@ -89,8 +71,8 @@ After=network.target
 Type=simple
 User=librehardwaremonitor
 Group=librehardwaremonitor
-WorkingDirectory=/opt/librehardwaremonitor-exporter
-ExecStart=/opt/librehardwaremonitor-exporter/librehardwaremonitor-exporter
+WorkingDirectory=/opt/librehardwaremonitor_exporter
+ExecStart=/opt/librehardwaremonitor_exporter/librehardwaremonitor_exporter -lhm-url http://<host>:8085/data.json
 Restart=always
 RestartSec=10
 
@@ -101,26 +83,26 @@ WantedBy=multi-user.target
 3. Create the user and directory:
 ```bash
 sudo useradd -r -s /bin/false librehardwaremonitor
-sudo mkdir -p /opt/librehardwaremonitor-exporter
-sudo cp librehardwaremonitor-exporter /opt/librehardwaremonitor-exporter/
-sudo chown -R librehardwaremonitor:librehardwaremonitor /opt/librehardwaremonitor-exporter
+sudo mkdir -p /opt/librehardwaremonitor_exporter
+sudo cp librehardwaremonitor_exporter /opt/librehardwaremonitor_exporter/
+sudo chown -R librehardwaremonitor:librehardwaremonitor /opt/librehardwaremonitor_exporter
 ```
 
 4. Enable and start the service:
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable librehardwaremonitor-exporter
-sudo systemctl start librehardwaremonitor-exporter
+sudo systemctl enable librehardwaremonitor_exporter
+sudo systemctl start librehardwaremonitor_exporter
 ```
 
 5. Check service status:
 ```bash
-sudo systemctl status librehardwaremonitor-exporter
+sudo systemctl status librehardwaremonitor_exporter
 ```
 
 6. View logs:
 ```bash
-sudo journalctl -u librehardwaremonitor-exporter -f
+sudo journalctl -u librehardwaremonitor_exporter -f
 ```
 
 ## Metrics
@@ -142,6 +124,17 @@ Maximum value of a hardware sensor.
 ### `librehardwaremonitor_up`
 Health check metric indicating whether the LibreHardwareMonitor data source is accessible.
 - **Value**: 1 if accessible, 0 if not accessible
+
+### Exporter metrics
+
+| Metric | Description |
+|--------|-------------|
+| `lhm_exporter_scrape_duration_seconds` | Time spent fetching and parsing LibreHardwareMonitor data |
+| `lhm_exporter_scrape_errors_total` | Total failed fetches from LibreHardwareMonitor |
+| `lhm_exporter_sensors` | Number of sensors exported in the last successful scrape |
+| `lhm_exporter_build_info` | Version, revision and Go version of the exporter |
+| `go_*`, `process_*` | Go runtime and process metrics |
+| `promhttp_metric_handler_requests_total` | `/metrics` requests by HTTP status |
 
 ## Sensor Types Supported
 
@@ -195,19 +188,18 @@ librehardwaremonitor_sensor_value{sensor_type="Load", sensor_name=~"Memory.*"}
 
 ## Troubleshooting
 
-1. **Connection refused**: Ensure LibreHardwareMonitor is running with HTTP server enabled
+1. **Connection refused**: Ensure LibreHardwareMonitor is running with HTTP server enabled and `-lhm-url` is correct. `librehardwaremonitor_up` will be `0` while it is unreachable
 2. **No metrics**: Check that the LibreHardwareMonitor endpoint is accessible
-3. **Invalid data**: Verify the JSON structure matches the expected format
-4. **Service won't start**: Check logs with `sudo journalctl -u librehardwaremonitor-exporter -f`
+3. **Invalid data**: Verify `-lhm-url` returns LibreHardwareMonitor's `data.json`
+4. **Service won't start**: Check logs with `sudo journalctl -u librehardwaremonitor_exporter -f`
 5. **Permission denied**: Ensure the service user has proper permissions
 
 ## Development
 
-To modify the exporter:
-
-1. Edit `main.go` to change the data source URL or add new metrics
-2. Run `go mod tidy` to update dependencies
-3. Build with `GOOS=linux GOARCH=arm go build -o librehardwaremonitor-exporter`
+```bash
+go vet ./...
+go test ./...
+```
 
 ## License
 
