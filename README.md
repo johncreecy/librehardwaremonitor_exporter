@@ -4,6 +4,10 @@ A Go-based Prometheus exporter that retrieves hardware monitoring data from [Lib
 
 > This project is not affiliated with the LibreHardwareMonitor project. It only reads the JSON served by LibreHardwareMonitor's remote web server.
 
+![Grafana gaming dashboard showing GPU and CPU temperature, load and power under load](docs/dashboard-gaming.png)
+
+The screenshot is the included [Grafana dashboard](#grafana-dashboards), shown while a game is running.
+
 ## Features
 
 - Fetches JSON data from LibreHardwareMonitor's HTTP endpoint
@@ -175,6 +179,26 @@ scrape_configs:
       - targets: ['localhost:8080']
     scrape_interval: 15s
 ```
+
+## Grafana dashboards
+
+Two ready-made dashboards are in [`grafana/`](grafana/). Import either one in Grafana with **Dashboards → New → Import → Upload JSON file**, then pick your Prometheus datasource.
+
+| File | For |
+|------|-----|
+| [`librehardwaremonitor-gaming.json`](grafana/librehardwaremonitor-gaming.json) | A gaming PC: GPU and CPU temperature, load, VRAM and power gauges on one screen, with collapsible sections for the detail. |
+| [`librehardwaremonitor-homelab.json`](grafana/librehardwaremonitor-homelab.json) | One or more machines: a per-host table (CPU, RAM, drives, power) plus trend graphs. |
+
+Both have a **Host** dropdown that filters by the Prometheus `instance` label. To show a friendly name instead of `address:port`, add a label to the scrape target and change the dropdown to use it:
+
+```yaml
+static_configs:
+  - targets: ['gaming-pc.lan:8080']
+    labels:
+      host: gaming-pc
+```
+
+Panels pick sensors by their `sensor_id` path (for example `/intelcpu/0/...`, `/amdcpu/0/...`, `/gpu-nvidia/0/...`, `/nvme/0/...`), so a panel stays empty if your hardware reports a different sensor. Temperature readings of 200 °C or more are ignored, because some GPUs report 255 when a sensor is unavailable. Open an issue with the output of `curl -s localhost:8080/metrics | grep sensor_value` if something you expect is missing.
 
 ## Example Queries
 
