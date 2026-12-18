@@ -1,6 +1,7 @@
-# Every push to main is tested, built and published as a pre-release v0.0.N and a container image.
-# Pushing a v*.*.* tag (the real release, e.g. v0.1.0) runs the same pipeline with that version.
-# This is a separate workflow so run_number only counts main (and tag) runs, not pull requests.
+# Every push to main is tested, built and published as a pre-release v0.0.N plus a container image.
+# Pushing a v*.*.* tag (the real release, e.g. v0.1.0) runs the same steps with that version.
+# Separate from ci.yml so run_number only counts main (and tag) runs, not pull requests.
+# No marketplace actions: plain shell on the runner, the work is done by scripts/build.sh.
 name: release
 
 on:
@@ -8,103 +9,59 @@ on:
     branches: [main]
     tags: ["v*.*.*"]
 
-# never cancel: every main commit gets its own version
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
 permissions:
-  contents: read
+  contents: write # create the release and tag
+  packages: write # push the image to ghcr.io
 
 jobs:
-  test:
+  release:
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - run: scripts/build.sh test
-
-  version:
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.v.outputs.version }}
-      prerelease: ${{ steps.v.outputs.prerelease }}
-    steps:
-      - id: v
+      - name: checkout
         run: |
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.extraheader=Authorization: Basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+            echo "PRERELEASE=false" >> "$GITHUB_ENV"
           else
-            echo "version=0.0.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "VERSION=0.0.${{ github.run_number }}" >> "$GITHUB_ENV"
+            echo "PRERELEASE=true" >> "$GITHUB_ENV"
           fi
 
-  # binaries for every platform, built in containers by the same script used locally
-  binaries:
-    needs: [test, version]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - run: scripts/build.sh binaries
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-          COMMIT: ${{ github.sha }}
-      - run: cd out && sha256sum * > SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: binaries
-          path: out/*
-          retention-days: 7
+      # multi-platform builds need a buildx builder with the container driver
+      - run: docker buildx create --use
 
-  # multi-arch image pushed to GitHub Container Registry (private while the repo is private)
-  image:
-    needs: [test, version]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: name
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64,linux/arm/v7
-          push: true
-          build-args: |
-            VERSION=${{ needs.version.outputs.version }}
-            COMMIT=${{ github.sha }}
-          # "latest" only moves on a real tag, main builds move "edge"
-          tags: |
-            ${{ steps.name.outputs.image }}:${{ needs.version.outputs.version }}
-            ${{ steps.name.outputs.image }}:${{ needs.version.outputs.prerelease == 'true' && 'edge' || 'latest' }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: test
+        run: scripts/build.sh test
 
-  release:
-    needs: [version, binaries, image]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: binaries
-          path: out
-      - name: publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.version.outputs.version }}
-          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+      - name: binaries
+        run: |
+          COMMIT="$GITHUB_SHA" scripts/build.sh binaries
+          cd out && sha256sum * > SHA256SUMS
+
+      # multi-arch image on GitHub Container Registry (private while the repo is private)
+      # "latest" only moves on a real tag, main builds move "edge"
+      - name: image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          moving=latest; [ "$PRERELEASE" = true ] && moving=edge
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build \
+            --platform linux/amd64,linux/arm64,linux/arm/v7 \
+            --build-arg "VERSION=$VERSION" --build-arg "COMMIT=$GITHUB_SHA" \
+            -t "$image:$VERSION" -t "$image:$moving" \
+            --push .
+
+      - name: release
         run: |
           flags="--generate-notes"
           [ "$PRERELEASE" = true ] && flags="$flags --prerelease"

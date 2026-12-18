@@ -1,4 +1,6 @@
 # Checks pull requests. Pushes to main are checked by release.yml.
+# No marketplace actions: everything is plain shell on the runner, and the real work is
+# scripts/build.sh, the same script used on a developer machine.
 name: ci
 
 on:
@@ -15,7 +17,14 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      # the same container build as running scripts/build.sh test by hand
+      - name: checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c "http.extraheader=Authorization: Basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - run: docker buildx create --use
       - run: scripts/build.sh test
