@@ -28,6 +28,18 @@ cd librehardwaremonitor_exporter
 go build -o librehardwaremonitor_exporter
 ```
 
+### Container build (only Docker needed)
+
+Tests and builds run inside containers, so no Go toolchain is required:
+
+```bash
+scripts/build.sh test       # gofmt, go vet, go test
+scripts/build.sh binaries   # linux amd64/arm64/armv7 and windows amd64 into ./out
+scripts/build.sh image      # runtime image for this machine
+# use the IP of the machine running LibreHardwareMonitor, and keep the quotes
+docker run --rm -p 8080:8080 -e LHM_URL="http://192.168.1.50:8085/data.json" librehardwaremonitor_exporter:dev
+```
+
 ## Configuration
 
 | Flag | Environment variable | Default | Description |

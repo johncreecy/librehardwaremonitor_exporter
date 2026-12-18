@@ -1,15 +1,21 @@
-name: CI
+# Checks pull requests. Pushes to main are checked by release.yml.
+name: ci
+
 on:
-  push:
-    branches: [main]
   pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test ./...
+      - uses: docker/setup-buildx-action@v3
+      # the same container build as running scripts/build.sh test by hand
+      - run: scripts/build.sh test

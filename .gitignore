@@ -1,3 +1,4 @@
 librehardwaremonitor_exporter
 *.exe
 .DS_Store
+out/
