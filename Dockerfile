@@ -6,7 +6,7 @@
 
 # Go and distroless are pinned by tag and digest; Dependabot (.github/dependabot.yml) bumps both.
 # runs on the build machine's own architecture and cross-compiles, so no emulation is needed
-FROM --platform=$BUILDPLATFORM golang:1.26.12@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f AS base
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:4e7a11d248b16260caa034237b6215aeafa85cb8014fd8617b09f3456fd332ad AS base
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
