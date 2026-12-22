@@ -24,7 +24,9 @@ The screenshot is the included [Grafana dashboard](#grafana-dashboards), shown w
 
 ## Installation
 
-Clone and build (set `GOOS`/`GOARCH` to cross-compile, e.g. `GOOS=linux GOARCH=arm64` for a Raspberry Pi 4/5, or `GOARCH=arm` for older models):
+Prebuilt binaries for Linux (amd64, arm64, armv7) and Windows (amd64) are on the [Releases page](https://github.com/johncreecy/librehardwaremonitor_exporter/releases), with a `SHA256SUMS` file to check them against.
+
+Or clone and build (set `GOOS`/`GOARCH` to cross-compile, e.g. `GOOS=linux GOARCH=arm64` for a Raspberry Pi 4/5, or `GOARCH=arm` for older models):
 
 ```bash
 git clone https://github.com/johncreecy/librehardwaremonitor_exporter.git
@@ -40,9 +42,21 @@ Tests and builds run inside containers, so no Go toolchain is required:
 scripts/build.sh test       # gofmt, go vet, go test
 scripts/build.sh binaries   # linux amd64/arm64/armv7 and windows amd64 into ./out
 scripts/build.sh image      # runtime image for this machine
-# use the IP of the machine running LibreHardwareMonitor, and keep the quotes
-docker run --rm -p 8080:8080 -e LHM_URL="http://192.168.1.50:8085/data.json" librehardwaremonitor_exporter:dev
 ```
+
+### Docker
+
+Run the published image from Docker Hub. The same image is on `ghcr.io/johncreecy/librehardwaremonitor_exporter`. Use the IP of the machine running LibreHardwareMonitor, and keep the quotes:
+
+```bash
+docker run -d --name librehardwaremonitor_exporter --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 -e LHM_URL="http://192.168.1.50:8085/data.json" \
+  johncreecy/librehardwaremonitor_exporter:latest
+```
+
+`127.0.0.1:` publishes the port on this machine only. If Prometheus runs on another host, publish on that machine's LAN address instead (for example `-p 192.168.1.10:8080:8080`). The endpoint has no authentication, so keep it off the internet.
+
+To run an image you built yourself with `scripts/build.sh image`, use `librehardwaremonitor_exporter:dev` instead.
 
 ## Configuration
 
